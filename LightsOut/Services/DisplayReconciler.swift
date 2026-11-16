@@ -16,7 +16,28 @@ enum DisplayRecoveryAction: Equatable {
     case unmirror
 }
 
+/// CoreGraphics answers -1 (and UInt32.max for the mirror source) for an ID that
+/// WindowServer has dropped, e.g. a disconnected panel once the last real monitor
+/// is unplugged. Those sentinels mean "unknown", never "online, active, mirrored".
+struct DisplayLiveness: Equatable {
+    let online: Bool
+    let active: Bool
+    let mirrorSource: UInt32
+
+    init(rawOnline: Int32, rawActive: Int32, rawMirrorSource: UInt32) {
+        online = rawOnline == 1
+        active = online && rawActive == 1
+        mirrorSource = online && rawMirrorSource != UInt32.max ? rawMirrorSource : 0
+    }
+
+    var healthy: Bool { online && active && mirrorSource == 0 }
+}
+
 enum DisplayRecoveryPlanner {
+    static func action(_ live: DisplayLiveness) -> DisplayRecoveryAction {
+        action(online: live.online, active: live.active, mirrorSource: live.mirrorSource)
+    }
+
     static func action(online: Bool, active: Bool, mirrorSource: UInt32) -> DisplayRecoveryAction {
         if online && active && mirrorSource == 0 { return .none }
         // Enabling an offline panel and unmirroring it in the same transaction

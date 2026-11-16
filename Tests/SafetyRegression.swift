@@ -137,6 +137,18 @@ struct SafetyRegression {
         assert(DisplayRecoveryPlanner.action(online: false, active: false, mirrorSource: 0) == .enable)
         assert(DisplayRecoveryPlanner.action(online: true, active: false, mirrorSource: 2) == .enable)
         assert(DisplayRecoveryPlanner.action(online: true, active: true, mirrorSource: 2) == .unmirror)
+        // Regression: once the last monitor is unplugged WindowServer forgets a
+        // disconnected panel and CoreGraphics answers with error sentinels. They must
+        // plan an enable, not an unmirror that macOS rejects as an invalid display.
+        let forgotten = DisplayLiveness(rawOnline: -1, rawActive: -1, rawMirrorSource: .max)
+        assert(!forgotten.online && !forgotten.active && forgotten.mirrorSource == 0)
+        assert(DisplayRecoveryPlanner.action(forgotten) == .enable)
+        assert(DisplayRecoveryPlanner.action(
+            DisplayLiveness(rawOnline: 0, rawActive: 0, rawMirrorSource: 0)) == .enable)
+        assert(DisplayRecoveryPlanner.action(
+            DisplayLiveness(rawOnline: 1, rawActive: 1, rawMirrorSource: 0)) == .none)
+        assert(DisplayRecoveryPlanner.action(
+            DisplayLiveness(rawOnline: 1, rawActive: 1, rawMirrorSource: 2)) == .unmirror)
         var policy = DisplayPreferenceRestorePolicy()
         func candidate(_ now: Double, _ active: Set<String>, allowed: Bool = true) -> DisplayOffPreference? {
             policy.candidate(preferences: [entry], activeUUIDs: active, onlineUUIDs: active,
@@ -152,7 +164,7 @@ struct SafetyRegression {
         assert(candidate(25, ["builtin", "external"]) == nil)
         assert(candidate(27.9, ["builtin", "external"]) == nil)
         assert(candidate(28, ["builtin", "external"]) == entry)
-        // Lock/recovery pauses restoration; resume still waits three seconds.
+        // Sleep/recovery pauses restoration; resume still waits three seconds.
         assert(candidate(30, ["builtin", "external"], allowed: false) == nil)
         assert(candidate(31, ["builtin", "external"]) == nil)
         assert(candidate(34, ["builtin", "external"]) == entry)

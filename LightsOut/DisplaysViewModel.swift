@@ -29,7 +29,6 @@ class DisplaysViewModel: ObservableObject {
     private var preferencePolicy = DisplayPreferenceRestorePolicy()
     private var automaticRestoreEnabled = true
     private var systemSleeping = false
-    private var sessionLocked = false
     private var sessionInactive = false
     
     private var safetyTimer: Timer?
@@ -90,6 +89,11 @@ class DisplaysViewModel: ObservableObject {
         lockObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
     }
     
+    private func liveness(_ id: CGDirectDisplayID) -> DisplayLiveness {
+        DisplayLiveness(rawOnline: CGDisplayIsOnline(id), rawActive: CGDisplayIsActive(id),
+                        rawMirrorSource: CGDisplayMirrorsDisplay(id))
+    }
+
     private func displayUUID(_ id: CGDirectDisplayID) -> String? {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
         return CFUUIDCreateString(nil, uuid) as String
@@ -333,9 +337,16 @@ extension NSScreen {
 extension DisplaysViewModel {
     private func visibleDisplayIDs(excluding id: CGDirectDisplayID? = nil) -> Set<CGDirectDisplayID> {
         Set(displays.filter {
-            $0.id != id && $0.state == .active && CGDisplayIsActive($0.id) != 0
-                && CGDisplayIsOnline($0.id) != 0 && CGDisplayIsAsleep($0.id) == 0
-                && CGDisplayMirrorsDisplay($0.id) == kCGNullDirectDisplay
+            $0.id != id && $0.state == .active && liveness($0.id).healthy
+                && CGDisplayIsAsleep($0.id) == 0
+        }.map(\.id))
+    }
+
+    /// Usable displays that are still plugged in, awake or asleep.
+    private func attachedDisplayIDs() -> Set<CGDirectDisplayID> {
+        Set(displays.filter {
+            let live = liveness($0.id)
+            return $0.state == .active && live.online && live.mirrorSource == 0
         }.map(\.id))
     }
 
@@ -343,7 +354,7 @@ extension DisplaysViewModel {
         guard !recovering, display.state == .active,
               let uuid = display.uuid, uuid == displayUUID(display.id),
               displays.contains(where: { $0 === display }),
-              CGDisplayIsOnline(display.id) != 0, CGDisplayIsActive(display.id) != 0 else {
+              liveness(display.id).online, liveness(display.id).active else {
             throw DisplayError(msg: "Display is unavailable or recovery is still in progress.")
         }
         guard display.mirroredTo.isEmpty else {
@@ -394,20 +405,19 @@ extension DisplaysViewModel {
                 if name == NSWorkspace.sessionDidResignActiveNotification { self.sessionInactive = true }
                 if name == NSWorkspace.sessionDidBecomeActiveNotification { self.sessionInactive = false }
                 self.preferencePolicy.suspend()
+                // Screens waking on their own (idle lock screen) keep the hidden layout
+                // while its supporting monitors are still attached.
+                if name == NSWorkspace.screensDidWakeNotification { self.checkSafety(); return }
                 if self.displays.contains(where: { $0.state != .active }) { self.forceRecovery(preservePreferences: true) }
             })
         }
-        // These lock notifications are best-effort, undocumented macOS events.
-        // Keep topology, wake and watchdog recovery independent of their delivery.
+        // Locking keeps the layout the user chose: a hidden display stays hidden at the
+        // lock screen. These undocumented events only prompt an early safety check;
+        // topology callbacks and the watchdog still recover when a support is unplugged.
         for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
             lockObservers.append(DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name(name), object: nil, queue: .main
-            ) { [weak self] _ in
-                guard let self else { return }
-                self.sessionLocked = name == "com.apple.screenIsLocked"
-                self.preferencePolicy.suspend()
-                if self.displays.contains(where: { $0.state != .active }) { self.forceRecovery(preservePreferences: true) }
-            })
+            ) { [weak self] _ in self?.checkSafety() })
         }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.checkSafety() }
         timer.tolerance = 0.2
@@ -418,15 +428,17 @@ extension DisplaysViewModel {
     private func checkSafety() {
         if recovering { attemptRecovery(); return }
         fetchDisplays()
-        if visibleDisplayIDs().isEmpty && displays.contains(where: { $0.state == .unavailable })
+        // Keep retrying a display this app turned off, even once another monitor is back.
+        let stranded = displays.contains { $0.state == .unavailable && $0.isManagedDisabled }
+        if (stranded || visibleDisplayIDs().isEmpty && displays.contains(where: { $0.state == .unavailable }))
             && Date().timeIntervalSince(lastRecoveryAttempt) >= 15 {
             forceRecovery(preservePreferences: true)
             return
         }
         let hidden = displays.contains { $0.state == .mirrored || $0.state == .disconnected || $0.state == .pending }
         if hidden {
-            let visible = visibleDisplayIDs()
-            if DisplaySafetyPolicy.needsRecovery(visible: visible, anchors: anchors) {
+            // A support that merely sleeps (idle lock screen) is still attached.
+            if DisplaySafetyPolicy.needsRecovery(visible: attachedDisplayIDs(), anchors: anchors) {
                 forceRecovery(preservePreferences: true)
                 return
             }
@@ -443,12 +455,7 @@ extension DisplaysViewModel {
         fetchDisplays()
         for display in displays where recoveryIDs.contains(display.id) {
             let id = display.id
-            let online = CGDisplayIsOnline(id) != 0
-            let active = CGDisplayIsActive(id) != 0
-            let mirrorSource = CGDisplayMirrorsDisplay(id)
-            let action = DisplayRecoveryPlanner.action(
-                online: online, active: active, mirrorSource: mirrorSource
-            )
+            let action = DisplayRecoveryPlanner.action(liveness(id))
             // Observation comes first: a reattached monitor is often already healthy.
             if action == .none {
                 recoveryIDs.remove(id)
@@ -477,11 +484,13 @@ extension DisplaysViewModel {
                 configureStatus = 0
             }
             guard configureStatus == 0 else {
+                NSLog("LightsOut recovery: %@ display %u rejected (%ld)", "\(action)", id, configureStatus)
                 CGCancelDisplayConfiguration(config)
                 display.statusMessage = "Recovery failed (\(action): \(configureStatus)). Click Retry."
                 continue
             }
             let completed = CGCompleteDisplayConfiguration(config, .forAppOnly)
+            NSLog("LightsOut recovery: %@ display %u completed (%d)", "\(action)", id, completed.rawValue)
             if completed != .success {
                 display.statusMessage = "macOS could not restore this display (error \(completed.rawValue)). Click Retry."
             } else {
@@ -492,9 +501,7 @@ extension DisplaysViewModel {
         }
         gammaService.restoreAll()
         fetchDisplays()
-        recoveryIDs = recoveryIDs.filter { id in
-            !(CGDisplayIsOnline(id) != 0 && CGDisplayIsActive(id) != 0 && CGDisplayMirrorsDisplay(id) == 0)
-        }
+        recoveryIDs = recoveryIDs.filter { !liveness($0).healthy }
         if recoveryIDs.isEmpty || recoveryDeadline.expired(now: ProcessInfo.processInfo.systemUptime) {
             for display in displays where recoveryIDs.contains(display.id) {
                 display.state = .unavailable
@@ -516,7 +523,7 @@ extension DisplaysViewModel {
     }
 
     private func onlineUUIDs() -> Set<String> {
-        Set(displays.filter { CGDisplayIsOnline($0.id) != 0 }.compactMap(\.uuid))
+        Set(displays.filter { liveness($0.id).online }.compactMap(\.uuid))
     }
 
     private func visibleUUIDs(excluding id: CGDirectDisplayID? = nil) -> Set<String> {
@@ -543,7 +550,7 @@ extension DisplaysViewModel {
         let online = onlineUUIDs()
         guard let entry = preferencePolicy.candidate(preferences: preferences.entries,
             activeUUIDs: visibleUUIDs(), onlineUUIDs: online,
-            allowed: automaticRestoreEnabled && !recovering && !systemSleeping && !sessionLocked && !sessionInactive,
+            allowed: automaticRestoreEnabled && !recovering && !systemSleeping && !sessionInactive,
             now: ProcessInfo.processInfo.systemUptime),
             let display = displays.first(where: { $0.uuid == entry.targetUUID }) else { return }
         // The normal disable path rechecks hardware identity and last-visible-display safety.
