@@ -124,7 +124,8 @@ class DisplaysViewModel: ObservableObject {
         }
         displays = DisplayReconciler.reconcile(
             previous: displays, live: live, blackouts: blackoutIDs,
-            managedOffUUIDs: Set(preferences.entries.map(\.targetUUID))
+            managedOffUUIDs: Set(preferences.entries.map(\.targetUUID)),
+            knownUUID: { self.displayUUID($0) }
         )
         recoveryIDs.formIntersection(Set(displays.map(\.id)))
         for display in displays where recoveryIDs.contains(display.id) && display.state == .unavailable {

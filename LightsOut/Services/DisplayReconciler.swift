@@ -49,9 +49,12 @@ enum DisplayRecoveryPlanner {
 
 /// State on disk is a recovery hint, never authority over a live display.
 enum DisplayReconciler {
+    /// `knownUUID` asks WindowServer which device an offline ID still belongs to.
+    /// It answers nil once the device is unplugged and the ID has been dropped.
     static func reconcile(previous: [DisplayInfo], live: [DisplaySnapshot],
                           blackouts: Set<UInt32>,
-                          managedOffUUIDs: Set<String> = []) -> [DisplayInfo] {
+                          managedOffUUIDs: Set<String> = [],
+                          knownUUID: (UInt32) -> String? = { _ in nil }) -> [DisplayInfo] {
         let liveIDs = Set(live.map(\.id))
         let liveUUIDs = Set(live.compactMap(\.uuid))
         var result = live.map { snapshot -> DisplayInfo in
@@ -89,6 +92,12 @@ enum DisplayReconciler {
         for old in previous where !liveIDs.contains(old.id) {
             if let uuid = old.uuid, liveUUIDs.contains(uuid) { continue }
             guard old.isBuiltIn || old.isManagedDisabled else { continue }
+            // An unplugged external monitor cannot be re-enabled: macOS rejects its dropped
+            // ID with error 1001. Its saved off-preference is keyed by UUID and reapplies
+            // when it is plugged back in, so the row itself is no longer needed.
+            if !old.isBuiltIn {
+                guard let uuid = old.uuid, knownUUID(old.id) == uuid else { continue }
+            }
             old.isPrimary = false
             if old.state != .disconnected { old.state = .unavailable }
             result.append(old)
