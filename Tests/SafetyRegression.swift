@@ -51,6 +51,24 @@ struct SafetyRegression {
         let renumbered = DisplayReconciler.reconcile(previous: missing, live: [moved], blackouts: [])
         assert(renumbered.count == 1 && renumbered[0].id == 9 && renumbered[0].state == .active)
 
+        // Regression (error 1001): an external monitor this app turned off stays listed
+        // while WindowServer still knows its ID, and is dropped once it is unplugged.
+        let dell = DisplayInfo(id: 3, name: "DELL", state: .pending, isPrimary: false, uuid: "dell")
+        dell.isManagedDisabled = true
+        let hp = DisplaySnapshot(id: 2, uuid: "hp", name: "HP", isBuiltIn: false,
+            isPrimary: true, active: true, mirrorSource: 0)
+        let softOff = DisplayReconciler.reconcile(previous: [dell], live: [hp], blackouts: [],
+            knownUUID: { $0 == 3 ? "dell" : nil })
+        assert(softOff.contains { $0 === dell && $0.state == .unavailable },
+               "A soft-disconnected monitor that is still plugged in must stay recoverable")
+        let unplugged = DisplayReconciler.reconcile(previous: [dell], live: [hp], blackouts: [],
+            knownUUID: { _ in nil })
+        assert(unplugged.count == 1 && unplugged[0].uuid == "hp",
+               "An unplugged monitor must not be retried with its dropped ID")
+        let reusedID = DisplayReconciler.reconcile(previous: [dell], live: [hp], blackouts: [],
+            knownUUID: { _ in "other" })
+        assert(reusedID.count == 1, "A dropped ID reused by another device is not the old monitor")
+
         var deadline = RecoveryDeadline()
         deadline.begin(now: 100)
         for t in 101...107 { deadline.begin(now: Double(t)) }
@@ -137,6 +155,18 @@ struct SafetyRegression {
         assert(DisplayRecoveryPlanner.action(online: false, active: false, mirrorSource: 0) == .enable)
         assert(DisplayRecoveryPlanner.action(online: true, active: false, mirrorSource: 2) == .enable)
         assert(DisplayRecoveryPlanner.action(online: true, active: true, mirrorSource: 2) == .unmirror)
+        // Regression: once the last monitor is unplugged WindowServer forgets a
+        // disconnected panel and CoreGraphics answers with error sentinels. They must
+        // plan an enable, not an unmirror that macOS rejects as an invalid display.
+        let forgotten = DisplayLiveness(rawOnline: -1, rawActive: -1, rawMirrorSource: .max)
+        assert(!forgotten.online && !forgotten.active && forgotten.mirrorSource == 0)
+        assert(DisplayRecoveryPlanner.action(forgotten) == .enable)
+        assert(DisplayRecoveryPlanner.action(
+            DisplayLiveness(rawOnline: 0, rawActive: 0, rawMirrorSource: 0)) == .enable)
+        assert(DisplayRecoveryPlanner.action(
+            DisplayLiveness(rawOnline: 1, rawActive: 1, rawMirrorSource: 0)) == .none)
+        assert(DisplayRecoveryPlanner.action(
+            DisplayLiveness(rawOnline: 1, rawActive: 1, rawMirrorSource: 2)) == .unmirror)
         var policy = DisplayPreferenceRestorePolicy()
         func candidate(_ now: Double, _ active: Set<String>, allowed: Bool = true) -> DisplayOffPreference? {
             policy.candidate(preferences: [entry], activeUUIDs: active, onlineUUIDs: active,
@@ -152,7 +182,7 @@ struct SafetyRegression {
         assert(candidate(25, ["builtin", "external"]) == nil)
         assert(candidate(27.9, ["builtin", "external"]) == nil)
         assert(candidate(28, ["builtin", "external"]) == entry)
-        // Lock/recovery pauses restoration; resume still waits three seconds.
+        // Sleep/recovery pauses restoration; resume still waits three seconds.
         assert(candidate(30, ["builtin", "external"], allowed: false) == nil)
         assert(candidate(31, ["builtin", "external"]) == nil)
         assert(candidate(34, ["builtin", "external"]) == entry)

@@ -25,8 +25,8 @@ visible supporting monitors. Automatic recovery changes the observed state only.
 When a remembered supporting monitor returns awake and usable, LightsOut waits
 three stable seconds before reapplying the saved off state through the normal
 last-visible-display checks. A different monitor reusing the same numeric ID does
-not qualify. Restore is paused during recovery, sleep and observed locked/inactive
-sessions. A failed restore is not repeated until the display topology changes or
+not qualify. Restore is paused during recovery, system sleep and inactive
+(fast-user-switched) sessions. Locking the screen does not pause it. A failed restore is not repeated until the display topology changes or
 the user makes a new manual choice.
 
 Explicit Enable removes that monitor's off preference. Reset, Recover and the
@@ -68,10 +68,12 @@ remains available for recovery.
 
 Emergency recovery while the app is running: **Control + Option + Command + R**.
 The shortcut requires successful system registration and can conflict with another
-app. It is not a supported recovery mechanism at the lock/login screen. LightsOut
-instead attempts recovery on session changes and lock/unlock notifications; the
-latter are undocumented macOS events and their delivery is best-effort. Topology
-monitoring and the watchdog remain independent of these events. An alternative
+app. It is not a supported recovery mechanism at the lock/login screen. A hidden
+display stays hidden while the screen is locked, including when the screens idle
+to sleep and wake again; it comes back only when a supporting monitor is unplugged
+(topology monitoring and the watchdog keep running at the lock screen). System
+sleep and fast user switching still restore every display; after wake the saved
+off state is reapplied once the supporting monitor has been stable for three seconds. An alternative
 is `open 'lightsout://recover'` from Terminal or SSH in the logged-in GUI session. Neither
 automatic recovery path restarts WindowServer or logs out the user.
 
